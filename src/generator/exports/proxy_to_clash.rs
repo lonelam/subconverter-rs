@@ -206,13 +206,17 @@ pub fn proxy_to_clash_yaml(
 
     // Process each node
     for node in nodes.iter_mut() {
+        // Add proxy type prefix if enabled. Like the other format generators
+        // (surge/loon/quanx/singbox) and the C++ reference implementation,
+        // mutate the node's own remark so the group expansion below sees the
+        // exact names that end up in `proxies`; a throwaway copy left group
+        // members unprefixed and mihomo refused to load the config (#51).
+        if ext.append_proxy_type {
+            node.remark = format!("[{}] {}", node.proxy_type.to_string(), node.remark);
+        }
+
         // Create a local copy of the node for processing
         let mut remark = node.remark.clone();
-
-        // Add proxy type prefix if enabled
-        if ext.append_proxy_type {
-            remark = format!("[{}] {}", node.proxy_type.to_string(), remark);
-        }
 
         // Process remark with optional remarks list
         process_remark(&mut remark, &remarks_list, false);
@@ -477,5 +481,63 @@ proxies:
         assert!(output.contains("tuic-node"));
         assert!(output.contains("reality-opts"));
         assert!(!output.contains("client-fingerprint"));
+    }
+
+    /// `append_type=true` must prefix group members too: mihomo validates
+    /// that every `proxy-groups[].proxies` entry exists in `proxies:`, so a
+    /// group referencing the unprefixed name fails `mihomo -t` (#51).
+    #[test]
+    fn test_append_proxy_type_syncs_group_members() {
+        use crate::models::{ProxyGroupConfig, ProxyGroupType};
+        use crate::parser::explodes::explode_ss;
+
+        // The two dummy nodes from the issue #51 reproduction.
+        let mut nodes = Vec::new();
+        let mut node_a = Proxy::default();
+        assert!(explode_ss(
+            "ss://YWVzLTEyOC1nY206dGVzdA@127.0.0.1:8388#NodeA",
+            &mut node_a
+        ));
+        nodes.push(node_a);
+        let mut node_b = Proxy::default();
+        assert!(explode_ss(
+            "ss://YWVzLTEyOC1nY206dGVzdA@127.0.0.1:8389#NodeB",
+            &mut node_b
+        ));
+        nodes.push(node_b);
+
+        let groups = vec![ProxyGroupConfig {
+            name: "Proxy".to_string(),
+            group_type: ProxyGroupType::Select,
+            proxies: vec![".*".to_string()],
+            ..Default::default()
+        }];
+        let mut ext = ExtraSettings::default();
+        ext.append_proxy_type = true;
+        ext.enable_rule_generator = false;
+
+        let output = proxy_to_clash(&mut nodes, "", &mut Vec::new(), &groups, false, &mut ext);
+
+        // Parse the generated config instead of eyeballing the string:
+        // every group member must be a name that exists in `proxies`.
+        let doc: serde_yaml::Value = serde_yaml::from_str(&output).unwrap();
+        let names: Vec<String> = doc["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, vec!["[SS] NodeA".to_string(), "[SS] NodeB".to_string()]);
+        let members: Vec<String> = doc["proxy-groups"][0]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap().to_string())
+            .collect();
+        assert!(members.contains(&"[SS] NodeA".to_string()));
+        assert!(members.contains(&"[SS] NodeB".to_string()));
+        for member in &members {
+            assert!(names.contains(member), "group member '{member}' is not in proxies");
+        }
     }
 }
